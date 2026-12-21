@@ -143,6 +143,7 @@ tr.rj td{color:var(--red)}tr.rj .nm{text-decoration:line-through}
 .lowq{color:var(--red);font-weight:700}
 .imeta{font-size:12px;color:var(--mute);margin-top:3px;line-height:1.5}
 a.btn{display:inline-flex;align-items:center;min-height:44px;padding:8px 14px;border:1px solid var(--line);border-radius:8px;color:var(--ink);text-decoration:none;font-size:15px}
+.exnote{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:8px 0;padding:8px 10px;border:1px dashed var(--line);border-radius:8px}.exnote[hidden]{display:none}
 button.tiny{min-height:28px;padding:0 8px;font-size:12px}
 .sugs{display:grid;gap:4px}
 .cnt-bar{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;margin-bottom:10px}.cnt-bar input[type=search]{flex:1 1 220px;width:auto}
@@ -407,8 +408,9 @@ function subscribe(){}
 function eff(r){
  const items=r.items||[];const raw=items.reduce((s,i)=>s+(+i.amount||0),0);
  const whole=r.status==='rejected'||r.status==='personal';const rej=items.filter(i=>i.rejected);
- let s8=0,s10=0;if(!whole)for(const i of items){if(i.rejected)continue;if(+i.taxRate===8)s8+=+i.amount||0;else s10+=+i.amount||0}
- return {raw,whole,rej,total:s8+s10,s8,s10,t8:Math.trunc(s8*8/108),t10:Math.trunc(s10*10/110)};
+ let s8=0,s10=0,x8=0,x10=0,i8=0,i10=0;if(!whole)for(const i of items){if(i.rejected)continue;const a=+i.amount||0,ex=i.net!=null&&Number.isFinite(+i.net);
+  if(+i.taxRate===8){s8+=a;ex?x8+=a-(+i.net):i8+=a}else{s10+=a;ex?x10+=a-(+i.net):i10+=a}}
+ return {raw,whole,rej,total:s8+s10,s8,s10,t8:x8+Math.trunc(i8*8/108),t10:x10+Math.trunc(i10*10/110)};
 }
 const counted=r=>r.status==='approved'||r.status==='paid';
 
@@ -577,18 +579,59 @@ function attThumbs(list,removable){
 
 /* ===== 1. 員工批次上傳 ===== */
 function newDraft(o={}){return {id:nid('d'),store:'',date:'',pay:'員工代墊',total:'',note:'',items:[{id:nid('i'),name:'',zh:'',qty:'',unit:'',amount:'',taxRate:10}],attach:[],thumbs:[],img:null,sel:false,confirmNeg:false,reading:false,msg:'',errors:[],...o}}
+/* ===== 外税（税抜）收據：把消費稅依金額比例分攤到品項，讓品項加總＝含稅合計 ===== */
+const rateOf=it=>+it.taxRate===8?8:10;
+function exclBase(o){const b={8:0,10:0};for(const it of o.items||[]){const n=num(it.net!=null?it.net:it.amount);if(Number.isFinite(n))b[rateOf(it)]+=Math.round(n)}return b}
+function exclTaxes(o,b){
+ const T=num(o.total),t={8:0,10:0},ext=o.extTax||{},eb=o.extBase||{};
+ for(const r of [8,10]){if(!b[r]){t[r]=0;continue}
+  const p=num(ext[r]);t[r]=Number.isFinite(p)&&p>=0&&(eb[r]==null||+eb[r]===b[r])?Math.round(p):Math.round(b[r]*r/100)}
+ if(Number.isFinite(T)){const d=Math.round(T)-(b[8]+b[10]+t[8]+t[10]);const k=Math.abs(b[8])>=Math.abs(b[10])?8:10;
+  if(d&&Math.abs(d)<=Math.max(3,Math.abs(b[k])*.005)&&b[k]&&t[k]+d>=0)t[k]+=d}
+ return t;
+}
+function allocTax(o){
+ const b=exclBase(o),t=exclTaxes(o,b);
+ for(const r of [8,10]){
+  const L=(o.items||[]).filter(it=>rateOf(it)===r&&Number.isFinite(num(it.net)));if(!L.length)continue;
+  const B=b[r],T=t[r];let sh;
+  if(B>0){const raw=L.map(it=>T*Math.round(num(it.net))/B);sh=raw.map(Math.floor);let rem=T-sh.reduce((a,c)=>a+c,0);
+   raw.map((v,k)=>[v-Math.floor(v),k]).sort((a,c)=>c[0]-a[0]).forEach(([,k])=>{if(rem>0){sh[k]++;rem--}})}
+  else{sh=L.map(()=>0);let m=0;L.forEach((it,k)=>{if(num(it.net)>num(L[m].net))m=k});sh[m]=T}
+  L.forEach((it,k)=>{it.amount=Math.round(num(it.net))+sh[k]});
+ }
+ return {b,t};
+}
+function toExcl(o,taxes){
+ for(const it of o.items||[]){const a=num(it.net!=null?it.net:it.amount);if(Number.isFinite(a))it.net=Math.round(a)}
+ const b0=exclBase(o);
+ if(taxes&&typeof taxes==='object'){o.extTax={};o.extBase={};for(const r of [8,10]){const v=num(taxes[r]);if(Number.isFinite(v)&&v>=0&&b0[r]){o.extTax[r]=Math.round(v);o.extBase[r]=b0[r]}}}
+ o.taxMode='excl';return allocTax(o);
+}
+function toIncl(o){for(const it of o.items||[]){if(it.net!=null&&Number.isFinite(num(it.net)))it.amount=Math.round(num(it.net));delete it.net}o.taxMode='';delete o.extTax;delete o.extBase}
+/* 合計比品項加總多出的金額，剛好像 8%／10% 消費稅 → 判斷為外税 */
+function looksExcl(o){
+ if(o.taxMode==='excl')return false;const T=num(o.total);if(!Number.isFinite(T))return false;
+ const b={8:0,10:0};let any=false;for(const it of o.items||[]){const a=num(it.amount);if(!Number.isFinite(a))continue;if(it.net!=null)return false;b[rateOf(it)]+=a;any=true}
+ const sum=b[8]+b[10];if(!any||sum<=0)return false;const d=T-sum,exp=b[8]*.08+b[10]*.1;
+ return d>0&&Math.abs(d-exp)<=Math.max(3,sum*.005);
+}
+function exclLine(o){const b=exclBase(o),sum=itemSum(o.items||[]);return `税抜小計 ${yen(b[8]+b[10])} ＋ 外税 ${yen(sum-(b[8]+b[10]))} ＝ 含稅 ${yen(sum)}`}
 const itemSum=items=>items.reduce((s,it)=>s+(Number.isFinite(num(it.amount))?num(it.amount):0),0);
-function itemsEditor(items){
- return `<div class="scroll"><table class="items"><thead><tr><th>品名</th><th>中文（可空）</th><th class="num">採購數量</th><th>單位</th><th class="num">金額（含稅）</th><th>稅率</th><th></th></tr></thead><tbody>${items.map(it=>`<tr data-it="${it.id}"><td class="w"><input data-if="name" value="${esc(it.name)}" placeholder="品名" aria-label="品名"></td><td><input data-if="zh" value="${esc(it.zh||'')}" aria-label="中文"></td><td><input class="n" data-if="qty" inputmode="decimal" value="${esc(it.qty??'')}" aria-label="採購數量"></td><td><input class="u" data-if="unit" value="${esc(it.unit||'')}" aria-label="單位"></td><td><input class="n ${num(it.amount)<0?'neg':''}" data-if="amount" inputmode="numeric" value="${esc(it.amount??'')}" aria-label="金額"></td><td><select data-if="taxRate" aria-label="稅率">${opt(8,'8%',+it.taxRate===8)}${opt(10,'10%',+it.taxRate!==8)}</select></td><td><button class="ghost" data-a="delItem" aria-label="刪除品項">✕</button></td></tr>`).join('')}</tbody></table></div><div><button class="ghost" data-a="addItem">＋ 新增品項（折扣請填負數）</button></div>`;
+function itemsEditor(items,ex){
+ return `<div class="scroll"><table class="items"><thead><tr><th>品名</th><th>中文（可空）</th><th class="num">採購數量</th><th>單位</th><th class="num">${ex?'金額（税抜，照收據）':'金額（含稅）'}</th><th>稅率</th><th></th></tr></thead><tbody>${items.map(it=>`<tr data-it="${it.id}"><td class="w"><input data-if="name" value="${esc(it.name)}" placeholder="品名" aria-label="品名"></td><td><input data-if="zh" value="${esc(it.zh||'')}" aria-label="中文"></td><td><input class="n" data-if="qty" inputmode="decimal" value="${esc(it.qty??'')}" aria-label="採購數量"></td><td><input class="u" data-if="unit" value="${esc(it.unit||'')}" aria-label="單位"></td><td>${ex?`<input class="n ${num(it.net)<0?'neg':''}" data-if="net" inputmode="numeric" value="${esc(it.net??'')}" aria-label="税抜金額">`:`<input class="n ${num(it.amount)<0?'neg':''}" data-if="amount" inputmode="numeric" value="${esc(it.amount??'')}" aria-label="金額">`}</td><td><select data-if="taxRate" aria-label="稅率">${opt(8,'8%',+it.taxRate===8)}${opt(10,'10%',+it.taxRate!==8)}</select></td><td><button class="ghost" data-a="delItem" aria-label="刪除品項">✕</button></td></tr>`).join('')}</tbody></table></div><div><button class="ghost" data-a="addItem">＋ 新增品項（折扣請填負數）</button></div>`;
 }
 function totBlock(o){
- const sum=itemSum(o.items),neg=o.items.some(it=>num(it.amount)<0),t=num(o.total);
+ const sum=itemSum(o.items),neg=o.items.some(it=>num(it.amount)<0),t=num(o.total),ex=o.taxMode==='excl';
  const mis=Number.isFinite(t)&&Math.round(t)!==Math.round(sum)?`與單據合計相差 ${yen(t-sum)}`:'';
- return `<div class="row tot"><span>品項加總 <b data-sum>${yen(sum)}</b></span><label class="row">單據合計<input data-df="total" inputmode="numeric" value="${esc(o.total??'')}" aria-label="單據合計"></label><span class="red small" data-mis>${esc(mis)}</span></div>
+ return `${ex?`<div class="exnote"><span class="b">外税</span> <span data-exl>${exclLine(o)}</span><span class="small mute">各品項已含分攤的消費稅</span><button class="ghost" data-a="toIncl">不是外税，還原</button></div>`:`<div class="exnote" data-exb ${looksExcl(o)?'':'hidden'}><span class="small">單據合計比品項加總多出的金額，看起來是外加的消費稅。</span><button data-a="toExcl">這張是外税：把消費稅分攤到品項</button></div>`}
+ <div class="row tot"><span>品項加總${ex?'（含稅）':''} <b data-sum>${yen(sum)}</b></span><label class="row">單據合計<input data-df="total" inputmode="numeric" value="${esc(o.total??'')}" aria-label="單據合計"></label><span class="red small" data-mis>${esc(mis)}</span></div>
  <div class="negbox" data-neg ${neg?'':'hidden'}><label class="chk"><input type="checkbox" data-df="confirmNeg" ${o.confirmNeg?'checked':''}> 此單據含折扣／折讓等負數金額，我已確認金額正確</label></div>`;
 }
 function updTot(el){
  const card=el.closest('[data-d],[data-e]');const o=ctx(el);if(!card||!o)return;
+ if(o.taxMode==='excl'){allocTax(o);const x=card.querySelector('[data-exl]');if(x)x.textContent=exclLine(o)}
+ const xb=card.querySelector('[data-exb]');if(xb)xb.hidden=!looksExcl(o);
  const sum=itemSum(o.items),t=num(o.total);
  card.querySelector('[data-sum]').textContent=yen(sum);
  card.querySelector('[data-mis]').textContent=Number.isFinite(t)&&Math.round(t)!==Math.round(sum)?`與單據合計相差 ${yen(t-sum)}`:'';
@@ -599,7 +642,7 @@ function draftCard(d,i){
  <div class="draft-top"><label class="chk"><input type="checkbox" data-df="sel" ${d.sel?'checked':''}> 選取</label><b>單據 ${i+1}</b>${d.reading?'<span class="b s-a">AI 辨識中…</span>':''}${d.msg?`<span class="small mute">${esc(d.msg)}</span>`:''}<span class="grow"></span>${d.img&&S.aiOK&&!d.reading?'<button data-a="reread">重新辨識</button>':''}<button class="ghost red" data-a="delDraft">刪除這張</button></div>
  <div class="draft-body"><div class="thumbs">${d.thumbs.length?d.thumbs.map(t=>`<img src="${esc(t)}" alt="領收書預覽">`).join(''):'<div class="nothumb mute">無附件</div>'}</div>
  <div class="draft-form"><div class="g3"><label class="fld"><span>店家 *</span><input data-df="store" value="${esc(d.store)}"></label><label class="fld"><span>日期 *</span><input type="date" data-df="date" value="${esc(d.date)}"></label><label class="fld"><span>付款方式</span><select data-df="pay">${PAYS.map(x=>opt(x,x,x===d.pay)).join('')}</select></label></div>
- ${itemsEditor(d.items)}${totBlock(d)}
+ ${itemsEditor(d.items,d.taxMode==='excl')}${totBlock(d)}
  ${d.errors?.length?`<ul class="errs">${d.errors.map(e=>`<li>${esc(e)}</li>`).join('')}</ul>`:''}
  <label class="fld"><span>備註</span><input data-df="note" value="${esc(d.note||'')}"></label></div></div></article>`;
 }
@@ -676,20 +719,25 @@ async function addFiles(files){
 async function pool(list,n,f){let i=0;await Promise.all(Array.from({length:Math.min(n,list.length)},async()=>{while(i<list.length){const j=list[i++];try{await f(j)}catch(e){console.error(e)}}}))}
 /* AI 辨識 */
 const PROMPT=`你是日本領收書／收據（レシート・領収書）的讀取助手。請讀取圖片中的所有領收書（可能 1 張或多張），只回傳 JSON 陣列，不要其他文字。
-每張領收書一個物件：{"store":"店名","date":"YYYY-MM-DD","total":含稅合計數字或 null,"items":[{"name":"品名（照領收書上的寫法）","zh":"繁體中文通用名稱（不含品牌，保留容量或尺寸，例如「透明垃圾袋45L」，可空字串）","qty":採購數量數字（不明則 1）,"unit":"單位（個/本/パック/袋/ケース 等，不明則空字串）","amount":含稅金額整數,"taxRate":8 或 10,"acc":"勘定科目"}]}
+每張領收書一個物件：{"store":"店名","date":"YYYY-MM-DD","total":含稅合計（實際支付的合計）數字或 null,"taxMode":"excl" 或 "incl","taxes":{"8":外税8%金額或 null,"10":外税10%金額或 null},"items":[{"name":"品名（照領收書上的寫法）","zh":"繁體中文通用名稱（不含品牌，保留容量或尺寸，例如「透明垃圾袋45L」，可空字串）","qty":採購數量數字（不明則 1）,"unit":"單位（個/本/パック/袋/ケース 等，不明則空字串）","amount":照領收書上印的金額整數,"taxRate":8 或 10,"acc":"勘定科目"}]}
 規則：
 - 標有 ※、＊、軽、軽減 等記號的品項為 8%（軽減税率），其他為 10%。
 - 値引・割引・クーポン 等折扣請列為獨立品項，amount 為負數。
-- 品項價格若為稅抜，請換算為含稅金額（四捨五入），讓品項加總等於含稅合計。
+- 品項金額一律照領收書上印的數字填，不要自己加稅或換算。
+- 品項價格未含稅時（品項前標「外」「外8」「外10」、或寫「外税」「税抜」「本体価格」、小計之後另外加消費税），taxMode 填 "excl"，並把領收書印的外税金額依稅率填入 taxes（例如 外税 8% ¥807 → {"8":807,"10":null}）；價格已含稅（「内税」「内8」「税込」）則 taxMode 填 "incl"，taxes 填 null。
 - 只有「お品代」或手寫領收書時，以一個品項記錄合計金額。
 - 和暦請換算成西元（令和8年＝2026年）。
 - acc 必須從下列擇一：仕入高（客人或員工餐用的食材、飲料、調味料）、消耗品費（清潔用品、館內備品、廚房紙巾、文具、小型用品）、車輛費（加油錢）（汽油・燃料）、車輛費（加油以外的車輛支出）、交際費、外注費、荷造運費、交通旅費、通信費、修繕費、水電光熱費、諸会費、支払手数料、雜費、廣告宣傳費、厚生福利費、給料手当、法定福利費。折扣行用與相關品項相同的科目。
 - 不是領收書時回傳 []。
-範例：[{"store":"はりまや 石打店","date":"2026-12-05","total":1260,"items":[{"name":"キャベツ","zh":"高麗菜","qty":2,"unit":"個","amount":356,"taxRate":8},{"name":"値引","zh":"折扣","qty":1,"unit":"","amount":-50,"taxRate":8}]}]`;
+範例：[{"store":"はりまや 石打店","date":"2026-12-05","total":1260,"taxMode":"incl","taxes":null,"items":[{"name":"キャベツ","zh":"高麗菜","qty":2,"unit":"個","amount":356,"taxRate":8},{"name":"値引","zh":"折扣","qty":1,"unit":"","amount":-50,"taxRate":8}]}]`;
 function coerceRec(o){
  const n=v=>v===null||v===undefined||v===''||!Number.isFinite(+v)?'':Math.round(+v);
  const items=(Array.isArray(o?.items)?o.items:[]).slice(0,80).map(x=>({id:nid('i'),name:String(x?.name??'').slice(0,120),zh:String(x?.zh??'').slice(0,60),qty:x?.qty==null||x?.qty===''||!Number.isFinite(+x.qty)?'':+x.qty,unit:String(x?.unit??'').slice(0,12),amount:n(x?.amount),taxRate:+x?.taxRate===8?8:10,acc:ACC_G[x?.acc]?x.acc:''}));
- return {store:String(o?.store??'').slice(0,80),date:/^\d{4}-\d{2}-\d{2}$/.test(o?.date||'')?o.date:'',total:n(o?.total),items:items.length?items:[{id:nid('i'),name:'',zh:'',qty:'',unit:'',amount:'',taxRate:10}]};
+ const rec={store:String(o?.store??'').slice(0,80),date:/^\d{4}-\d{2}-\d{2}$/.test(o?.date||'')?o.date:'',total:n(o?.total),items:items.length?items:[{id:nid('i'),name:'',zh:'',qty:'',unit:'',amount:'',taxRate:10}],taxMode:''};
+ const T=num(rec.total),sum=itemSum(rec.items),saysEx=String(o?.taxMode||'').toLowerCase()==='excl';
+ // AI 說是外税、且合計比品項加總多（AI 沒有自己加稅）→ 分攤；或差額剛好像消費稅也分攤
+ if((saysEx&&Number.isFinite(T)&&T-sum>Math.max(2,sum*.004))||looksExcl(rec)){toExcl(rec,o?.taxes&&typeof o.taxes==='object'?o.taxes:null);rec.exAuto=true}
+ return rec;
 }
 async function hashBlob(b){try{const h=await crypto.subtle.digest('SHA-256',await b.arrayBuffer());return [...new Uint8Array(h)].map(x=>x.toString(16).padStart(2,'0')).join('')}catch(e){return null}}
 function ocrGet(h){const v=h?LS.get('kk_ocr_'+h,null):null;return v&&Date.now()-v.t<864e5?v.r:null}
@@ -703,9 +751,11 @@ async function recognize(d,force){
   const list=(Array.isArray(res)?res:(res&&typeof res==='object'?[res]:[])).map(coerceRec);
   if(!S.drafts.includes(d))return;
   if(!list.length){d.msg='未辨識出領收書內容，請手動填寫';return}
+  for(const k of ['taxMode','extTax','extBase','exAuto'])delete d[k];
   Object.assign(d,list[0],{pay:d.pay});
   if(list.length>1){const at=S.drafts.indexOf(d);S.drafts.splice(at+1,0,...list.slice(1).map(x=>newDraft({...x,attach:d.attach,thumbs:d.thumbs,img:null,msg:'與上一張同一圖片'})));toast(`同一頁辨識出 ${list.length} 張領收書，已分開列出`)}
   if(d.items.some(it=>num(it.amount)<0))d.msg='含折扣（負數金額），請確認';
+  else if(d.exAuto)d.msg='外税收據：已把消費稅分攤到各品項，請核對';
  }catch(e){
   if(['ai_off','not_granted','sampling_disabled','images_unavailable'].includes(e?.code)){S.aiOK=false;d.msg='AI 辨識尚未設定，請手動填寫'}
   else if(e?.code==='ai_error'){d.msg='AI 回應錯誤，請按「重新辨識」或手動填寫'}
@@ -721,12 +771,13 @@ function validateDraft(d){
  if(!/^\d{4}-\d{2}-\d{2}$/.test(d.date||''))e.push('請填寫日期');
  const its=d.items.filter(it=>String(it.name??'').trim()||String(it.amount??'').trim());
  if(!its.length)e.push('請至少填寫一個品項');
- its.forEach((it,k)=>{const n=k+1;if(!String(it.name).trim())e.push(`第 ${n} 個品項缺少品名`);if(!Number.isFinite(num(it.amount)))e.push(`第 ${n} 個品項金額不是數字`);if(String(it.qty??'').trim()!==''){const q=num(it.qty);if(!Number.isFinite(q)||q<0)e.push(`第 ${n} 個品項採購數量需為 0 以上的數字`)}});
+ its.forEach((it,k)=>{const n=k+1;if(!String(it.name).trim())e.push(`第 ${n} 個品項缺少品名`);if(!Number.isFinite(num(it.amount))||(d.taxMode==='excl'&&!Number.isFinite(num(it.net))))e.push(`第 ${n} 個品項金額不是數字`);if(String(it.qty??'').trim()!==''){const q=num(it.qty);if(!Number.isFinite(q)||q<0)e.push(`第 ${n} 個品項採購數量需為 0 以上的數字`)}});
  if(String(d.total??'').trim()!==''&&!Number.isFinite(num(d.total)))e.push('單據合計不是數字');
  if(its.some(it=>num(it.amount)<0)&&!d.confirmNeg)e.push('此單據含折扣／負數金額，請勾選下方的確認方塊');
  return e;
 }
-function itemsOut(items){return items.filter(it=>String(it.name??'').trim()||String(it.amount??'').trim()).map(it=>{const q=String(it.qty??'').trim();return {id:it.id||nid('i'),name:String(it.name).trim(),zh:String(it.zh||'').trim(),qty:q===''?null:num(q),unit:String(it.unit||'').trim(),amount:Math.round(num(it.amount)),taxRate:+it.taxRate===8?8:10,acc:ACC_G[it.acc]?it.acc:'',staffMeal:!!it.staffMeal,rejected:!!it.rejected,rejectReason:it.rejectReason||''}})}
+function itemsOut(items){return items.filter(it=>String(it.name??'').trim()||String(it.amount??'').trim()).map(it=>{const q=String(it.qty??'').trim();return {id:it.id||nid('i'),name:String(it.name).trim(),zh:String(it.zh||'').trim(),qty:q===''?null:num(q),unit:String(it.unit||'').trim(),amount:Math.round(num(it.amount)),...(it.net!=null&&Number.isFinite(num(it.net))?{net:Math.round(num(it.net))}:{}),taxRate:+it.taxRate===8?8:10,acc:ACC_G[it.acc]?it.acc:'',staffMeal:!!it.staffMeal,rejected:!!it.rejected,rejectReason:it.rejectReason||''}})}
+const exFields=o=>o.taxMode==='excl'?{taxMode:'excl',extTax:o.extTax||null,extBase:o.extBase||null}:{taxMode:'',extTax:null,extBase:null};
 async function uploadAttach(list,cache){
  const out=[];let missing=0;
  for(const a of list){
@@ -751,7 +802,7 @@ async function submitAll(){
   try{
    const {out,missing}=await uploadAttach(d.attach,cache);
    const id=nid('r'),now=nowIso(),t=num(d.total);
-   await dbSet('receipts',id,{id,no:makeNo(d.date),uid:S.me.id,staffId:ap.staffId,applicant:ap.name,pay:d.pay||'員工代墊',store:String(d.store).trim(),date:d.date,total:Number.isFinite(t)?Math.round(t):null,items:itemsOut(d.items),attachments:out,noFile:missing>0,status:'pending',tag:'',simulated:false,note:d.note||'',createdAt:now,updatedAt:now,history:[{at:now,act:'送出',by:who(),note:''}],stockApplied:{},resubmitted:false,lastReturnReason:'',returnReason:'',rejectReason:'',freeeDone:false});
+   await dbSet('receipts',id,{id,no:makeNo(d.date),uid:S.me.id,staffId:ap.staffId,applicant:ap.name,pay:d.pay||'員工代墊',store:String(d.store).trim(),date:d.date,total:Number.isFinite(t)?Math.round(t):null,items:itemsOut(d.items),...exFields(d),attachments:out,noFile:missing>0,status:'pending',tag:'',simulated:false,note:d.note||'',createdAt:now,updatedAt:now,history:[{at:now,act:'送出',by:who(),note:''}],stockApplied:{},resubmitted:false,lastReturnReason:'',returnReason:'',rejectReason:'',freeeDone:false});
    S.drafts.splice(S.drafts.indexOf(d),1);ok++;if(missing)miss++;
   }catch(e){bad++;d.errors=['送出失敗：'+errMsg(e)]}
  }
@@ -784,7 +835,7 @@ function editPanel(r,ed){
  return `<div class="rc-d" data-e="${r.id}"><b>補件與修改</b>
  <div class="fld"><span>附件（可移除舊檔、加入新檔）</span><div class="atts">${attThumbs(ed.attach,true)}<label class="att" style="cursor:pointer"><input type="file" data-fe multiple accept="image/jpeg,image/png,image/webp,image/gif,application/pdf,.pdf" hidden><span>＋ 加檔</span></label></div></div>
  <div class="g3"><label class="fld"><span>店家 *</span><input data-df="store" value="${esc(ed.store)}"></label><label class="fld"><span>日期 *</span><input type="date" data-df="date" value="${esc(ed.date)}"></label><label class="fld"><span>付款方式</span><select data-df="pay">${PAYS.map(x=>opt(x,x,x===ed.pay)).join('')}</select></label></div>
- ${itemsEditor(ed.items)}${totBlock(ed)}
+ ${itemsEditor(ed.items,ed.taxMode==='excl')}${totBlock(ed)}
  ${ed.errors?.length?`<ul class="errs">${ed.errors.map(x=>`<li>${esc(x)}</li>`).join('')}</ul>`:''}
  <label class="fld"><span>補件說明（選填）</span><input data-df="note" value="${esc(ed.note||'')}"></label>
  <div class="row end"><button data-a="cancelEdit">取消</button><button class="pri" data-a="resubmit" ${S.busy?'disabled':''}>重新送出</button></div></div>`;
@@ -797,7 +848,7 @@ async function resubmit(r){
   const {out,missing}=await uploadAttach(ed.attach,new Map());
   const removed=(r.attachments||[]).filter(a=>!out.some(o=>o.id===a.id));
   const t=num(ed.total);
-  await commit({...r,store:String(ed.store).trim(),date:ed.date,pay:ed.pay,total:Number.isFinite(t)?Math.round(t):null,items:itemsOut(ed.items).map(it=>({...it,rejected:false,rejectReason:''})),attachments:out,noFile:missing>0,note:ed.note||'',status:'pending',resubmitted:true,resubmittedAt:nowIso(),lastReturnReason:r.returnReason||r.lastReturnReason||'',returnReason:''},'補件重新送出',ed.note||'');
+  await commit({...r,store:String(ed.store).trim(),date:ed.date,pay:ed.pay,total:Number.isFinite(t)?Math.round(t):null,items:itemsOut(ed.items).map(it=>({...it,rejected:false,rejectReason:''})),...exFields(ed),attachments:out,noFile:missing>0,note:ed.note||'',status:'pending',resubmitted:true,resubmittedAt:nowIso(),lastReturnReason:r.returnReason||r.lastReturnReason||'',returnReason:''},'補件重新送出',ed.note||'');
   if(removed.length){try{await api('delFiles',{ids:removed.map(a=>a.id)})}catch(e){}}
   S.edit.delete(r.id);toast('已重新送出，狀態回到「待審核」');
  }catch(e){ed.errors=['送出失敗：'+errMsg(e)]}
@@ -833,7 +884,7 @@ function vReview(){
 function reviewCard(r){
  const e=eff(r),open=S.open.has(r.id);
  return `<article class="rc st-${r.status}" data-r="${r.id}"><div class="rc-main"><div><div class="rc-t"><b>${esc(r.store)}</b> <span class="mute">${esc(r.date)}</span></div>
- <div class="small mute">${esc(r.no)}・${esc(r.applicant)}・${esc(payOf(r))}${r.simulated?'・<span class="b">模擬</span>':''}${r.noFile?'・<span class="red">附件未上傳</span>':''}${r.freeeDone?'・freee 已登錄':''}</div>
+ <div class="small mute">${esc(r.no)}・${esc(r.applicant)}・${esc(payOf(r))}${r.simulated?'・<span class="b">模擬</span>':''}${r.taxMode==='excl'?'・<span class="b">外税</span>':''}${r.noFile?'・<span class="red">附件未上傳</span>':''}${r.freeeDone?'・freee 已登錄':''}</div>
  ${r.status==='pending'&&r.resubmitted?`<div class="resub"><span class="b s-a">已補檔／已重新送出</span> 上次退回原因：${esc(r.lastReturnReason||'—')}</div>`:''}
  ${r.status==='returned'?`<div class="red small">需補件・退回原因：${esc(r.returnReason||'—')}</div>`:''}</div>
  <div class="rc-amt">${e.whole?`<b class="red">¥0</b><span class="small mute"><s>${yen(e.raw)}</s></span>`:`<b>${yen(e.total)}</b>${e.rej.length?`<span class="small mute">原 ${yen(e.raw)}</span>`:''}`}</div>
@@ -857,9 +908,10 @@ function reviewDetail(r,e){
  return `<div class="rc-d">
  <div class="atts">${(r.attachments||[]).length?attThumbs(r.attachments):'<span class="small mute">沒有附件</span>'}</div>
  <div class="scroll"><table class="stack"><thead><tr><th>品名</th><th>中文</th><th class="num">採購數量</th><th>稅率</th><th class="num">金額</th><th>勘定科目</th><th>庫存</th><th>單項駁回</th></tr></thead><tbody>
- ${(r.items||[]).map(i=>{const v=invOf(i.name);return `<tr class="${i.rejected?'rj':''}" data-it="${i.id}"><td class="nm">${esc(i.name)}</td><td>${esc(i.zh||'')}</td><td class="num">${i.qty==null?'—':esc(i.qty)} ${esc(i.unit||'')}</td><td>${+i.taxRate===8?'8%':'10%'}</td><td class="num">${yen(+i.amount)}</td><td>${accSel(accOf(r,i),'data-ich="acc" aria-label="勘定科目" style="width:auto;min-height:36px;padding:4px 6px;font-size:14px"')}${accOf(r,i)==='仕入高'?`<label class="chk small" style="min-height:30px"><input type="checkbox" data-ich="staffMeal" ${i.staffMeal?'checked':''}> 員工餐</label>`:''}</td><td class="small">${v?esc(LIBS[v.lib]||''):(()=>{if(i.rejected||+i.amount<0)return '<span class="mute">—</span>';const sm=similarInv(i,1)[0];return `<a href="#inventory" data-a="goNew">${sm?'待確認歸檔':'未入庫'}</a>${sm?`<br><span class="mute">可能是 ${esc(sm.v.name)}</span>`:''}`})()}</td><td>${i.rejected?`<span class="small">${esc(i.rejectReason||'未填原因')}</span> <button class="ghost" data-a="unrejItem">取消駁回</button>`:(e.whole?'':'<button class="ghost red" data-a="rejItem">駁回此項</button>')}</td></tr>`}).join('')}
+ ${(r.items||[]).map(i=>{const v=invOf(i.name);return `<tr class="${i.rejected?'rj':''}" data-it="${i.id}"><td class="nm">${esc(i.name)}</td><td>${esc(i.zh||'')}</td><td class="num">${i.qty==null?'—':esc(i.qty)} ${esc(i.unit||'')}</td><td>${+i.taxRate===8?'8%':'10%'}</td><td class="num">${yen(+i.amount)}${i.net!=null?`<br><span class="small mute">税抜 ${yen(+i.net)}</span>`:''}</td><td>${accSel(accOf(r,i),'data-ich="acc" aria-label="勘定科目" style="width:auto;min-height:36px;padding:4px 6px;font-size:14px"')}${accOf(r,i)==='仕入高'?`<label class="chk small" style="min-height:30px"><input type="checkbox" data-ich="staffMeal" ${i.staffMeal?'checked':''}> 員工餐</label>`:''}</td><td class="small">${v?esc(LIBS[v.lib]||''):(()=>{if(i.rejected||+i.amount<0)return '<span class="mute">—</span>';const sm=similarInv(i,1)[0];return `<a href="#inventory" data-a="goNew">${sm?'待確認歸檔':'未入庫'}</a>${sm?`<br><span class="mute">可能是 ${esc(sm.v.name)}</span>`:''}`})()}</td><td>${i.rejected?`<span class="small">${esc(i.rejectReason||'未填原因')}</span> <button class="ghost" data-a="unrejItem">取消駁回</button>`:(e.whole?'':'<button class="ghost red" data-a="rejItem">駁回此項</button>')}</td></tr>`}).join('')}
  </tbody></table></div>
- <div class="taxbox"><div>有效核銷金額<br><b>${e.whole?'¥0':yen(e.total)}</b></div><div>8% 對象 <b>${yen(e.s8)}</b><br><span class="small mute">內消費稅 ${yen(e.t8)}</span></div><div>10% 對象 <b>${yen(e.s10)}</b><br><span class="small mute">內消費稅 ${yen(e.t10)}</span></div>${r.total!=null&&Math.round(r.total)!==Math.round(e.raw)?`<div class="red">單據合計 ${yen(r.total)} 與品項加總 ${yen(e.raw)} 不一致</div>`:''}</div>
+ <div class="taxbox"><div>有效核銷金額<br><b>${e.whole?'¥0':yen(e.total)}</b></div><div>8% 對象 <b>${yen(e.s8)}</b><br><span class="small mute">內消費稅 ${yen(e.t8)}</span></div><div>10% 對象 <b>${yen(e.s10)}</b><br><span class="small mute">內消費稅 ${yen(e.t10)}</span></div>${r.total!=null&&Math.round(r.total)!==Math.round(e.raw)?`<div class="red">單據合計 ${yen(r.total)} 與品項加總 ${yen(e.raw)} 不一致${looksExcl(r)&&r.status!=='personal'?`<br><button data-a="rcExcl" style="margin-top:6px">這張是外税：把消費稅分攤到品項</button>`:''}</div>`:''}</div>
+ ${r.taxMode==='excl'?`<div class="exnote"><span class="b">外税</span> ${exclLine(r)}<span class="small mute">各品項金額已含分攤的消費稅</span>${r.status!=='personal'?'<button class="ghost" data-a="rcIncl">還原為税抜金額</button>':''}</div>`:''}
  <div class="freee"><div class="row"><b>freee 登錄輔助</b><span class="grow"></span><label class="chk small"><input type="checkbox" data-ch="freeeDone" ${r.freeeDone?'checked':''}> 已登錄 freee</label></div>
  ${s==='personal'?'<p class="small red">私人物品／不予核銷：不登錄 freee。</p>':''}${fl.length?`<div class="scroll"><table><thead><tr><th>取引日</th><th>取引先</th><th>勘定科目</th><th>税区分</th><th class="num">金額（税込）</th><th>備考</th></tr></thead><tbody>${fl.map(l=>`<tr>${l.map((c,k)=>`<td class="${k===4?'num':''}">${esc(k===4?yen(c):c)}</td>`).join('')}</tr>`).join('')}</tbody></table></div><button class="ghost" data-a="copyFreee">複製 freee 登錄內容</button>`:'<p class="small mute">此單據沒有可登錄的金額。</p>'}
  <div class="row"><label class="fld" style="max-width:220px"><span>付款方式</span><select data-ch="pay">${PAYS.map(x=>opt(x,x,payOf(r)===x)).join('')}</select></label><label class="fld" style="max-width:260px"><span>全部品項套用勘定科目</span>${accSel('','data-ch="accAll"','（選擇後套用）')}</label></div></div>
@@ -901,15 +953,15 @@ function stList(){
 }
 function itemSummary(r){const ok=(r.items||[]).filter(i=>!i.rejected).map(i=>i.name);const s=ok.slice(0,3).join('、');return ok.length>3?`${s} 等 ${ok.length} 項`:s}
 function stPaper(list){
- const s=S.st;let tot=0,s8=0,s10=0;const rows=[];
- list.forEach((r,k)=>{const e=eff(r);tot+=e.total;s8+=e.s8;s10+=e.s10;
+ const s=S.st;let tot=0,s8=0,s10=0,x8=0,x10=0;const rows=[];
+ list.forEach((r,k)=>{const e=eff(r);tot+=e.total;s8+=e.s8;s10+=e.s10;if(!e.whole){x8+=e.t8;x10+=e.t10}
   const sub=e.whole?[`<tr class="sub last brk"><td></td><td colspan="5">${r.status==='personal'?'私人物品／不予核銷':'整張駁回（不核發）'}：${esc(wholeReason(r))}</td></tr>`]:e.rej.map((i,j)=>`<tr class="sub ${j===e.rej.length-1?'last brk':''}"><td></td><td colspan="5">↳ 單項駁回：${esc(i.name)}　${yen(+i.amount)}（${esc(i.rejectReason||'未填原因')}）</td></tr>`);
   rows.push(`<tr class="${e.whole?'xr':''} ${sub.length?'hs':'brk'}"><td class="n">${k+1}</td><td>${esc(r.date)}</td><td>${esc(r.store)}</td><td>${esc(itemSummary(r)||'—')}</td><td>${esc(payOf(r))}</td><td class="n">${e.whole?'¥0':yen(e.total)}</td></tr>`,...sub)});
  return `<div class="paper" id="stPaper"><div class="hd"><div><h1>員工代墊簽收明細</h1><div class="sub">每張發票一筆彙整・僅列入勾選的單據</div></div><div class="inn">${esc(INN.name)}<br>${esc(INN.zip)}<br>${esc(INN.tel)}</div></div>
  <div class="meta"><span>申請人：<b>${esc(s.who||'—')}</b></span><span>期間：${esc(s.month||'全部')}</span><span>付款方式：${esc(s.pay==='all'?'全部':s.pay)}</span><span>製表日：${today()}</span></div>
  <table><thead><tr><th style="width:36px">No.</th><th style="width:92px">日期</th><th>店家</th><th>內容</th><th style="width:84px">付款方式</th><th style="width:100px">核銷金額</th></tr></thead><tbody>${rows.join('')||'<tr><td colspan="6" style="text-align:center;color:#888;padding:24px">尚未勾選任何單據</td></tr>'}</tbody>
  <tfoot><tr class="brk"><td colspan="5">核銷總額（共 ${list.length} 張）</td><td class="n">${yen(tot)}</td></tr></tfoot></table>
- <div class="tax brk"><span>8% 對象 ${yen(s8)}（內稅 ${yen(Math.trunc(s8*8/108))}）</span><span>10% 對象 ${yen(s10)}（內稅 ${yen(Math.trunc(s10*10/110))}）</span></div>
+ <div class="tax brk"><span>8% 對象 ${yen(s8)}（內稅 ${yen(x8)}）</span><span>10% 對象 ${yen(s10)}（內稅 ${yen(x10)}）</span></div>
  <div class="sign brk"><div>申請人簽收</div><div>主管核准</div><div>日期</div></div>
  <div class="foot">※ 單項駁回之品項另列、不計入核銷金額；整張駁回與私人物品／不予核銷之單據以 ¥0 列示、不計入總額。</div></div>`;
 }
@@ -1395,7 +1447,7 @@ const A={
  reread(b){const d=dOf(b);if(d){recognize(d,true)}},
  addItem(b){const o=ctx(b);o.items.push({id:nid('i'),name:'',zh:'',qty:'',unit:'',amount:'',taxRate:o.items.at(-1)?.taxRate||10});sched()},
  delItem(b){const o=ctx(b),it=itOf(b);o.items=o.items.filter(x=>x!==it);if(!o.items.length)o.items.push({id:nid('i'),name:'',zh:'',qty:'',unit:'',amount:'',taxRate:10});sched()},
- editRet(b){const r=rOf(b);S.edit.set(r.id,{store:r.store,date:r.date,pay:payOf(r),total:r.total??'',note:'',items:structuredClone(r.items||[]).map(i=>({...i,qty:i.qty??''})),attach:structuredClone(r.attachments||[]),confirmNeg:false,errors:[]});sched()},
+ editRet(b){const r=rOf(b);S.edit.set(r.id,{store:r.store,date:r.date,pay:payOf(r),total:r.total??'',taxMode:r.taxMode||'',extTax:r.extTax||null,extBase:r.extBase||null,note:'',items:structuredClone(r.items||[]).map(i=>({...i,qty:i.qty??''})),attach:structuredClone(r.attachments||[]),confirmNeg:false,errors:[]});sched()},
  cancelEdit(b){S.edit.delete(b.closest('[data-e]').dataset.e);sched()},
  rmAtt(b){const ed=eOf(b);ed.attach.splice(+b.dataset.i,1);sched()},
  resubmit(b){return resubmit(rOf(b))},
@@ -1403,6 +1455,10 @@ const A={
  toggle(b){const id=rOf(b).id;S.open.has(id)?S.open.delete(id):S.open.add(id);sched()},
  async approve(b){await commit({...rOf(b),status:'approved'},'核銷');toast('已核銷')},
  async paid(b){await commit({...rOf(b),status:'paid'},'標記已支付');toast('已標記為已支付')},
+ toExcl(b){const o=ctx(b);if(!o)return;const {t}=toExcl(o,null);toast(`已把消費稅 ${yen(t[8]+t[10])} 分攤到各品項`);sched()},
+ toIncl(b){const o=ctx(b);if(!o)return;toIncl(o);toast('已還原為原本的金額');sched()},
+ async rcExcl(b){const r=rOf(b),n=structuredClone(r);const {t}=toExcl(n,null);await commit(n,'外税換算',`消費稅 ${yen(t[8]+t[10])} 分攤到品項，合計 ${yen(itemSum(n.items))}`);toast(`已改為外税：合計 ${yen(itemSum(n.items))}`)},
+ async rcIncl(b){const r=rOf(b);if(!await modal({title:'還原為税抜金額？',html:'<p>各品項會改回收據上印的税抜金額，不再包含消費稅。</p>',ok:'還原'}))return;const n=structuredClone(r);toIncl(n);n.taxMode='';n.extTax=null;n.extBase=null;await commit(n,'取消外税換算','');toast('已還原')},
  async toPending(b){await commit({...rOf(b),status:'pending'},'改回待審核')},
  async ret(b){const r=rOf(b);
   const v=await modal({title:'退回單據',html:`<div class="fld"><span>退回類型</span><label class="chk"><input type="radio" name="rt" value="returned" checked> <span><b>需補件（可重送）</b><br><span class="small mute">員工可在「我的申報紀錄」補傳檔案、修改後重新送出</span></span></label><label class="chk"><input type="radio" name="rt" value="personal"> <span><b>私人物品／不予核銷</b><br><span class="small mute">鎖定 ¥0、不入 freee、不回補庫存，員工無法重送</span></span></label></div><label class="fld"><span>原因（員工會看到）</span><textarea id="rtR" rows="3" placeholder="必填"></textarea></label>`,ok:'退回',validate:(x,m)=>m.querySelector('#rtR').value.trim()?'':'請填寫原因',collect:m=>({t:m.querySelector('input[name=rt]:checked').value,why:m.querySelector('#rtR').value.trim()})});
@@ -1481,7 +1537,7 @@ document.addEventListener('input',e=>{
  const t=e.target;if(!$('#main').contains(t))return;
  if(t.dataset.k==='name'){S.name=t.value;LS.set('kk_name',t.value);return}
  if(t.dataset.df&&t.type!=='checkbox'){const o=ctx(t);if(o){o[t.dataset.df]=t.value;if(t.dataset.df==='total')updTot(t)}return}
- if(t.dataset.if&&t.tagName==='INPUT'){const it=itOf(t);if(it){it[t.dataset.if]=t.value;if(t.dataset.if==='amount'){t.classList.toggle('neg',num(t.value)<0);updTot(t)}}return}
+ if(t.dataset.if&&t.tagName==='INPUT'){const it=itOf(t);if(it){it[t.dataset.if]=t.value;if(t.dataset.if==='amount')delete it.net;if(t.dataset.if==='amount'||t.dataset.if==='net'){t.classList.toggle('neg',num(t.value)<0);updTot(t)}}return}
  if(t.hasAttribute('data-cntq')){S.cntQ=t.value;clearTimeout(_qt);_qt=setTimeout(()=>sched(true),250);return}
  if(t.dataset.flt==='q'){S.f.q=t.value;clearTimeout(_qt);_qt=setTimeout(()=>sched(true),300)}
  if(t.dataset.pk){S.pick[t.dataset.pk]=t.value}
@@ -1493,7 +1549,7 @@ document.addEventListener('change',async e=>{
  if(t.hasAttribute('data-fe')){const ed=eOf(t),fs=[...t.files];t.value='';const jobs=await filesToJobs(fs);for(const j of jobs){ed.attach.push({...j.attach,thumb:j.thumb})}sched();return}
  if(t.dataset.k){const k=t.dataset.k;S[k]=t.value;if(k!=='upWho')LS.set('kk_'+k,t.value);if(k==='upWho')sched(true);return}
  if(t.dataset.df){const o=ctx(t);if(!o)return;if(t.type==='checkbox'){o[t.dataset.df]=t.checked;if(t.dataset.df==='sel')sched()}else o[t.dataset.df]=t.value;return}
- if(t.dataset.if==='taxRate'){const it=itOf(t);if(it)it.taxRate=+t.value;return}
+ if(t.dataset.if==='taxRate'){const it=itOf(t);if(it){it.taxRate=+t.value;updTot(t)}return}
  if(t.hasAttribute('data-mw')){S.mineWho=t.value;sched(true);return}
  if(t.dataset.flt&&t.dataset.flt!=='q'){S.f[t.dataset.flt]=t.value;sched(true);return}
  if(t.dataset.st){S.st[t.dataset.st]=t.type==='checkbox'?t.checked:t.value;sched(true);return}
